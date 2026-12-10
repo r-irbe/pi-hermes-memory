@@ -4,6 +4,29 @@ import type { SkillDocument, SkillScope } from "../types.js";
 export interface ParsedSkillFile {
   meta: Record<string, string>;
   body: string;
+  /** Raw frontmatter lines for keys skill_manage does not own (skills/CONVENTION.md), kept verbatim. */
+  extraFrontmatter: string[];
+}
+
+/** Keys skill_manage rewrites; every other key (scope, origin, side_effects, provenance, ...) passes through. */
+const MANAGED_FRONTMATTER_KEYS = new Set([
+  "name", "display_name", "description", "version", "created", "updated",
+  "status", "approved_by", "approved_on",
+]);
+
+export type SkillStatus = "staged" | "approved" | "deprecated";
+
+/** Legacy integer versions (`version: 1`) become `"1.0.0"` (pre-contract remediation). */
+export function toSemver(value: string | number | undefined): string {
+  const raw = String(value ?? "1").trim();
+  if (/^\d+\.\d+\.\d+$/.test(raw)) return raw;
+  const major = Number.parseInt(raw, 10);
+  return `${Number.isFinite(major) && major > 0 ? major : 1}.0.0`;
+}
+
+export function bumpSemver(value: string, level: "minor" | "patch"): string {
+  const [major, minor, patch] = toSemver(value).split(".").map(Number);
+  return level === "minor" ? `${major}.${minor + 1}.0` : `${major}.${minor}.${patch + 1}`;
 }
 
 function parseScalar(value: string): string {
@@ -21,31 +44,43 @@ function parseScalar(value: string): string {
 
 export function parseFrontmatter(raw: string): ParsedSkillFile {
   const match = raw.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
-  if (!match) return { meta: {}, body: raw.trim() };
+  if (!match) return { meta: {}, body: raw.trim(), extraFrontmatter: [] };
 
   const meta: Record<string, string> = {};
+  const extraFrontmatter: string[] = [];
+  let currentKeyIsExtra = false;
   for (const line of match[1].split("\n")) {
+    if (/^\s/.test(line)) {
+      // Continuation (block-list item) of the previous key.
+      if (currentKeyIsExtra) extraFrontmatter.push(line);
+      continue;
+    }
     const idx = line.indexOf(":");
     if (idx > 0) {
       const key = line.slice(0, idx).trim();
-      const value = parseScalar(line.slice(idx + 1));
-      meta[key] = value;
+      meta[key] = parseScalar(line.slice(idx + 1));
+      currentKeyIsExtra = !MANAGED_FRONTMATTER_KEYS.has(key);
+      if (currentKeyIsExtra) extraFrontmatter.push(line);
     }
   }
 
-  return { meta, body: match[2].trim() };
+  return { meta, body: match[2].trim(), extraFrontmatter };
 }
 
 function yamlDoubleQuoted(value: string): string {
   return JSON.stringify(value);
 }
 
-export function formatFrontmatter(doc: Pick<SkillDocument, "name" | "displayName" | "description" | "version" | "created" | "updated" | "body">): string {
+export function formatFrontmatter(
+  doc: Pick<SkillDocument, "name" | "displayName" | "description" | "created" | "updated" | "body">
+    & { version: string | number; status?: SkillStatus; approvedBy?: string; approvedOn?: string; extraFrontmatter?: string[] },
+): string {
   const lines = [
     "---",
     `name: ${yamlDoubleQuoted(doc.name)}`,
     `description: ${yamlDoubleQuoted(doc.description)}`,
-    `version: ${doc.version}`,
+    `version: ${yamlDoubleQuoted(toSemver(doc.version))}`,
+    `status: ${doc.status ?? "staged"}`,
     `created: ${yamlDoubleQuoted(doc.created)}`,
     `updated: ${yamlDoubleQuoted(doc.updated)}`,
   ];
@@ -53,6 +88,11 @@ export function formatFrontmatter(doc: Pick<SkillDocument, "name" | "displayName
   if (doc.displayName && doc.displayName.trim() && doc.displayName.trim() !== doc.name) {
     lines.push(`display_name: ${yamlDoubleQuoted(doc.displayName.trim())}`);
   }
+  // Only an operator promotion (not skill_manage) produces approved_*; agent writes pass status "staged".
+  if (doc.status === "approved" && doc.approvedBy && doc.approvedOn) {
+    lines.push(`approved_by: ${yamlDoubleQuoted(doc.approvedBy)}`, `approved_on: ${yamlDoubleQuoted(doc.approvedOn)}`);
+  }
+  lines.push(...(doc.extraFrontmatter ?? []));
 
   lines.push("---", doc.body);
   return lines.join("\n");

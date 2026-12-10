@@ -11,7 +11,9 @@ import { scanContent } from "./content-scanner.js";
 import {
   buildSkillId,
   exists,
+  bumpSemver,
   formatFrontmatter,
+  toSemver,
   jaccardSimilarity,
   parseFrontmatter,
   parseSkillId,
@@ -259,7 +261,9 @@ export class SkillStore {
           name: slug,
           displayName: parsed.meta.display_name?.trim() || parsed.meta.name?.trim() || undefined,
           description: parsed.meta.description?.trim() || `Migrated legacy skill: ${slug}`,
-          version: Number.parseInt(parsed.meta.version || "1", 10) || 1,
+          version: toSemver(parsed.meta.version),
+          status: "staged" as const,
+          extraFrontmatter: parsed.extraFrontmatter,
           created: parsed.meta.created || today(),
           updated: parsed.meta.updated || today(),
           body: parsed.body || `# ${slug}\n`,
@@ -304,7 +308,9 @@ export class SkillStore {
           name: slug,
           displayName: parsed.meta.display_name?.trim() || parsed.meta.name?.trim() || undefined,
           description: parsed.meta.description?.trim() || `Migrated legacy skill: ${slug}`,
-          version: Number.parseInt(parsed.meta.version || "1", 10) || 1,
+          version: toSemver(parsed.meta.version),
+          status: "staged" as const,
+          extraFrontmatter: parsed.extraFrontmatter,
           created: parsed.meta.created || today(),
           updated: parsed.meta.updated || today(),
           body: parsed.body || `# ${slug}\n`,
@@ -444,10 +450,15 @@ export class SkillStore {
       name: storedName,
       displayName,
       description,
-      version: 1,
+      version: "1.0.0",
+      status: "staged",
       created: stamp,
       updated: stamp,
       body,
+      extraFrontmatter: [
+        `scope: ${resolvedScope === "global" ? "global" : `project:${this.projectName}`}`,
+        "origin: agent-lesson",
+      ],
     }));
 
     return {
@@ -507,10 +518,12 @@ export class SkillStore {
       name: doc.name,
       displayName: doc.displayName,
       description: doc.description,
-      version: doc.version + 1,
+      version: bumpSemver(doc.semver, "patch"),
+      status: "staged",
       created: doc.created,
       updated: today(),
       body: result.join("\n").trim(),
+      extraFrontmatter: doc.extraFrontmatter,
     }));
 
     return {
@@ -543,10 +556,12 @@ export class SkillStore {
       name: doc.name,
       displayName: doc.displayName,
       description: newDescription,
-      version: doc.version + 1,
+      version: bumpSemver(doc.semver, "minor"),
+      status: "staged",
       created: doc.created,
       updated: today(),
       body: newBody,
+      extraFrontmatter: doc.extraFrontmatter,
     }));
 
     return {
@@ -654,10 +669,14 @@ export class SkillStore {
       name: parsed.slug,
       displayName: doc.displayName,
       description: doc.description,
-      version: doc.version,
+      version: doc.semver,
+      status: doc.status,
+      approvedBy: doc.approvedBy,
+      approvedOn: doc.approvedOn,
       created: doc.created,
       updated: doc.updated,
       body: doc.body,
+      extraFrontmatter: doc.extraFrontmatter,
     }));
 
     try {
@@ -882,7 +901,7 @@ export class SkillStore {
   private async readLocation(location: SkillLocation): Promise<SkillDocument | null> {
     try {
       const raw = await fs.readFile(location.path, "utf-8");
-      const { meta, body } = parseFrontmatter(raw);
+      const { meta, body, extraFrontmatter } = parseFrontmatter(raw);
       const skillName = meta.name?.trim() || location.slug;
       const displayName = meta.display_name?.trim() || undefined;
       return {
@@ -895,6 +914,11 @@ export class SkillStore {
         displayName,
         description: meta.description?.trim() || "",
         version: Number.parseInt(meta.version || "1", 10) || 1,
+        semver: toSemver(meta.version),
+        status: meta.status === "approved" || meta.status === "deprecated" ? meta.status : "staged",
+        approvedBy: meta.approved_by || undefined,
+        approvedOn: meta.approved_on || undefined,
+        extraFrontmatter,
         created: meta.created || today(),
         updated: meta.updated || today(),
         body,
