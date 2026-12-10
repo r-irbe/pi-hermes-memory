@@ -721,6 +721,12 @@ export class SkillStore {
     return { findings: after.length > 0 ? { contractFindings: formatContractFindings(after) } : {} };
   }
 
+  /** Rewrite a convention `scope:` key for the move target; legacy skills without it are left alone. */
+  private withMovedScope(extraFrontmatter: string[], targetScope: SkillScope): string[] {
+    if (!extraFrontmatter.some((line) => line.startsWith("scope:"))) return extraFrontmatter;
+    return setFrontmatterScalar(extraFrontmatter, "scope", targetScope === "global" ? "global" : `project:${this.projectName}`);
+  }
+
   /** Move `<skill>/evals/eval.md` along with its SKILL.md. */
   private async moveEvalFile(fromSkillPath: string, toSkillPath: string): Promise<void> {
     const fromEval = evalPathFor(fromSkillPath);
@@ -799,10 +805,40 @@ export class SkillStore {
     }
 
     await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    const movedFrontmatter = this.withMovedScope(doc.extraFrontmatter, targetScope);
 
     // Same-filesystem move: use rename first for atomicity and to avoid duplicate windows.
+    let renamed = false;
     try {
       await fs.rename(doc.path, targetPath);
+      renamed = true;
+    } catch (renameError) {
+      const code = (renameError as NodeJS.ErrnoException)?.code;
+      if (code !== "EXDEV") {
+        return {
+          success: false,
+          error: `Move to ${targetScope} failed before copy for skill '${skillId}'. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${renameError instanceof Error ? renameError.message : String(renameError)}`,
+        };
+      }
+      // Cross-device fallback below.
+    }
+
+    if (renamed) {
+      if (movedFrontmatter !== doc.extraFrontmatter) {
+        await this.atomicWrite(targetPath, formatFrontmatter({
+          name: doc.name,
+          displayName: doc.displayName,
+          description: doc.description,
+          version: doc.semver,
+          status: doc.status,
+          approvedBy: doc.approvedBy,
+          approvedOn: doc.approvedOn,
+          created: doc.created,
+          updated: doc.updated,
+          body: doc.body,
+          extraFrontmatter: movedFrontmatter,
+        }));
+      }
       await this.moveEvalFile(doc.path, targetPath);
 
       if (path.basename(doc.path) === "SKILL.md") {
@@ -817,15 +853,6 @@ export class SkillStore {
         scope: targetScope,
         path: targetPath,
       };
-    } catch (renameError) {
-      const code = (renameError as NodeJS.ErrnoException)?.code;
-      if (code !== "EXDEV") {
-        return {
-          success: false,
-          error: `Move to ${targetScope} failed before copy for skill '${skillId}'. Source path: ${doc.path}. Destination path: ${targetPath}. Error: ${renameError instanceof Error ? renameError.message : String(renameError)}`,
-        };
-      }
-      // Cross-device fallback below.
     }
 
     // Cross-device fallback: copy then remove source.
@@ -840,7 +867,7 @@ export class SkillStore {
       created: doc.created,
       updated: doc.updated,
       body: doc.body,
-      extraFrontmatter: doc.extraFrontmatter,
+      extraFrontmatter: movedFrontmatter,
     }));
 
     try {

@@ -8,6 +8,40 @@ import * as os from "node:os";
 import * as assert from "node:assert/strict";
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import { SkillStore } from "../../src/store/skill-store.js";
+import { checkSkillContract, type SkillContractInput } from "../../src/store/skill-contract.js";
+
+/** Contract inputs + body for a skill that follows skills/CONVENTION.md. */
+const CONTRACT: SkillContractInput = {
+  sideEffects: "writes-remote",
+  provenance: ["pi session 2026-12-10: unit test", "maturity: observed-once"],
+  evalCases: [
+    { kind: "dispatch+", scenario: "'push the release'", required: "Selects the skill", prohibited: "Ignoring it" },
+    { kind: "dispatch+", scenario: "'ship it'", required: "Selects the skill", prohibited: "Ignoring it" },
+    { kind: "dispatch-", scenario: "'write a poem'", required: "Does not select", prohibited: "Selecting it" },
+    { kind: "behaviour", scenario: "Push rejected", required: "Fetch and rebase", prohibited: "Force-push" },
+    { kind: "behaviour", scenario: "CI red", required: "Stop", prohibited: "Merging anyway" },
+  ],
+};
+const CONTRACT_DESCRIPTION = "Push a release safely. Triggers: 'push the release', 'ship it'.";
+const CONTRACT_BODY = [
+  "## When to Use", "Releasing.", "",
+  "## When NOT to Use", "Drafts.", "",
+  "## Procedure", "1. Run tests.", "2. Push.", "",
+  "## Pitfalls", "- Never force-push a shared branch.", "",
+  "## Verification", "1. CI is green.", "",
+  "## Provenance", "- pi session 2026-12-10: unit test",
+].join("\n");
+
+async function contractFindings(skillPath: string): Promise<string[]> {
+  const raw = await fs.readFile(skillPath, "utf-8");
+  let evalMarkdown: string | null = null;
+  try {
+    evalMarkdown = await fs.readFile(path.join(path.dirname(skillPath), "evals", "eval.md"), "utf-8");
+  } catch {
+    evalMarkdown = null;
+  }
+  return checkSkillContract(raw, path.basename(path.dirname(skillPath)), evalMarkdown).map((f) => f.code);
+}
 
 let ROOT_DIR = "";
 let GLOBAL_SKILLS_DIR = "";
@@ -676,6 +710,150 @@ describe("SkillStore", { concurrency: 1 }, () => {
       assert.ok(result.success, `create failed: ${result.error}`);
       assert.strictEqual(result.skillId, "project:another-project:deploy-another-project");
       await fs.access(path.join(altProjectDir, "deploy-another-project", "SKILL.md"));
+    });
+  });
+
+  describe("skills convention", () => {
+    it("create with contract inputs writes a staged skill and evals/eval.md that pass the contract", async () => {
+      const store = await makeStore();
+      const result = await store.create("release-push", CONTRACT_DESCRIPTION, CONTRACT_BODY, "global", CONTRACT);
+      assert.ok(result.success, `create failed: ${result.error}`);
+
+      const raw = await readFile(result.path!);
+      assert.ok(raw.includes("status: staged"));
+      assert.ok(raw.includes("side_effects: writes-remote"));
+      assert.ok(raw.includes('provenance:\n  - "pi session 2026-12-10: unit test"'));
+      assert.ok(!raw.includes("approved_by"));
+      const evalMarkdown = await readFile(path.join(GLOBAL_SKILLS_DIR, "release-push", "evals", "eval.md"));
+      assert.ok(evalMarkdown.includes("| D1 | dispatch+ |"));
+      assert.deepStrictEqual(await contractFindings(result.path!), []);
+    });
+
+    it("create with contract inputs writes nothing when the skill breaks the contract", async () => {
+      const store = await makeStore();
+      const result = await store.create("release-push", "Push a release safely", CONTRACT_BODY, "global", CONTRACT);
+      assert.strictEqual(result.success, false);
+      assert.strictEqual(result.conflictType, "contract");
+      assert.ok(result.contractFindings!.some((line) => line.startsWith("SK-FM-DESC-002")));
+      await assert.rejects(fs.access(path.join(GLOBAL_SKILLS_DIR, "release-push")));
+    });
+
+    it("approve sets approved_by, approved_on and last_reviewed and keeps the contract", async () => {
+      const store = await makeStore();
+      const created = await store.create("release-push", CONTRACT_DESCRIPTION, CONTRACT_BODY, "global", CONTRACT);
+      const result = await store.approve(created.skillId!, "operator (D-121)");
+      assert.ok(result.success, `approve failed: ${result.error}`);
+
+      const doc = await store.loadSkill(created.skillId!);
+      assert.strictEqual(doc!.status, "approved");
+      assert.strictEqual(doc!.approvedBy, "operator (D-121)");
+      const raw = await readFile(created.path!);
+      assert.match(raw, /approved_on: "\d{4}-\d{2}-\d{2}"/);
+      assert.match(raw, /last_reviewed: "\d{4}-\d{2}-\d{2}"/);
+      assert.ok(raw.includes('version: "1.0.0"'));
+      assert.deepStrictEqual(await contractFindings(created.path!), []);
+    });
+
+    it("approve refuses a legacy skill that does not meet the contract and leaves it unchanged", async () => {
+      const store = await makeStore();
+      const created = await store.create("legacy-skill", "desc", "## Procedure\n1. Do it");
+      const before = await readFile(created.path!);
+      const result = await store.approve(created.skillId!, "operator");
+      assert.strictEqual(result.success, false);
+      assert.strictEqual(result.conflictType, "contract");
+      assert.strictEqual(await readFile(created.path!), before);
+    });
+
+    it("an agent patch of an approved skill returns it to staged and drops approved_*", async () => {
+      const store = await makeStore();
+      const created = await store.create("release-push", CONTRACT_DESCRIPTION, CONTRACT_BODY, "global", CONTRACT);
+      await store.approve(created.skillId!, "operator");
+
+      const result = await store.patch(created.skillId!, "Pitfalls", "- Never force-push.\n- Do not skip CI.");
+      assert.ok(result.success, `patch failed: ${result.error}`);
+      const raw = await readFile(created.path!);
+      assert.ok(raw.includes("status: staged"));
+      assert.ok(!raw.includes("approved_by"));
+      assert.ok(!raw.includes("approved_on"));
+      assert.ok(raw.includes('version: "1.0.1"'));
+      assert.ok(raw.includes("side_effects: writes-remote"));
+      assert.deepStrictEqual(await contractFindings(created.path!), []);
+    });
+
+    it("patching the Provenance section also replaces the frontmatter provenance list", async () => {
+      const store = await makeStore();
+      const created = await store.create("release-push", CONTRACT_DESCRIPTION, CONTRACT_BODY, "global", CONTRACT);
+      const result = await store.patch(created.skillId!, "Provenance", "- commit abc1234", ["commit abc1234", "maturity: repeated"]);
+      assert.ok(result.success, `patch failed: ${result.error}`);
+      const raw = await readFile(created.path!);
+      assert.ok(raw.includes('provenance:\n  - "commit abc1234"\n  - "maturity: repeated"'));
+      assert.ok(!raw.includes("unit test\""));
+    });
+
+    it("edit refuses to break a conforming skill and leaves the file unchanged", async () => {
+      const store = await makeStore();
+      const created = await store.create("release-push", CONTRACT_DESCRIPTION, CONTRACT_BODY, "global", CONTRACT);
+      const before = await readFile(created.path!);
+      const result = await store.edit(created.skillId!, "", "## Procedure\n1. Push");
+      assert.strictEqual(result.success, false);
+      assert.strictEqual(result.conflictType, "contract");
+      assert.ok(result.contractFindings!.some((line) => line.startsWith("SK-BODY-001")));
+      assert.strictEqual(await readFile(created.path!), before);
+    });
+
+    it("edit can bring a legacy skill up to the contract", async () => {
+      const store = await makeStore();
+      const created = await store.create("release-push", "desc", "## Procedure\n1. Do it");
+      const result = await store.edit(created.skillId!, CONTRACT_DESCRIPTION, CONTRACT_BODY, CONTRACT);
+      assert.ok(result.success, `edit failed: ${result.error}`);
+      assert.strictEqual(result.contractFindings, undefined);
+      assert.deepStrictEqual(await contractFindings(created.path!), []);
+    });
+
+    it("reads an old-format hermes skill and reports its contract findings on patch", async () => {
+      const store = await makeStore();
+      const skillDir = path.join(GLOBAL_SKILLS_DIR, "old-skill");
+      await fs.mkdir(skillDir, { recursive: true });
+      await fs.writeFile(path.join(skillDir, "SKILL.md"), [
+        "---",
+        'name: "old-skill"',
+        'description: "An old hermes skill"',
+        "version: 3",
+        'created: "2026-05-01"',
+        'updated: "2026-05-02"',
+        "---",
+        "## Procedure",
+        "1. Old step",
+      ].join("\n"));
+
+      const doc = await store.loadSkill("global:old-skill");
+      assert.strictEqual(doc!.version, 3);
+      assert.strictEqual(doc!.semver, "3.0.0");
+      assert.strictEqual(doc!.status, "staged");
+      assert.deepStrictEqual(doc!.extraFrontmatter, []);
+
+      const result = await store.patch("global:old-skill", "Procedure", "1. New step");
+      assert.ok(result.success, `patch failed: ${result.error}`);
+      assert.ok(result.contractFindings!.some((line) => line.startsWith("SK-EVAL-001")));
+      const raw = await readFile(path.join(skillDir, "SKILL.md"));
+      assert.ok(raw.includes('version: "3.0.1"'));
+      assert.ok(raw.includes("status: staged"));
+    });
+
+    it("move and delete carry evals/eval.md with the skill", async () => {
+      const store = await makeStore();
+      const created = await store.create("release-push", CONTRACT_DESCRIPTION, CONTRACT_BODY, "global", CONTRACT);
+      const moved = await store.move(created.skillId!, "project");
+      assert.ok(moved.success, `move failed: ${moved.error}`);
+      await fs.access(path.join(PROJECT_SKILLS_DIR, "release-push", "evals", "eval.md"));
+      await assert.rejects(fs.access(path.join(GLOBAL_SKILLS_DIR, "release-push")));
+      const movedRaw = await readFile(moved.path!);
+      assert.ok(movedRaw.includes("scope: project:demo-project"));
+      assert.ok(!movedRaw.includes("scope: global"));
+
+      const deleted = await store.delete(moved.skillId!);
+      assert.ok(deleted.success, `delete failed: ${deleted.error}`);
+      await assert.rejects(fs.access(path.join(PROJECT_SKILLS_DIR, "release-push")));
     });
   });
 });

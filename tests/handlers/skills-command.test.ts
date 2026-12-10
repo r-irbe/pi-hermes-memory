@@ -8,6 +8,8 @@ import {
   deleteSelectedSkills,
   filterSkillRows,
   moveSelectedSkills,
+  parseSkillApproveArgs,
+  registerSkillApproveCommand,
   registerSkillsCommand,
   SkillsManagerModal,
   type SkillBatchActionResult,
@@ -605,7 +607,7 @@ describe("registerSkillsCommand", () => {
     };
 
     registerSkillsCommand(pi as any, store as any);
-    assert.strictEqual(commands.length, 1);
+    assert.deepStrictEqual(commands.map((command) => command.name), ["memory-skills", "memory-skill-approve"]);
 
     await commands[0].handler({}, {
       hasUI: false,
@@ -662,7 +664,7 @@ describe("registerSkillsCommand", () => {
     };
 
     registerSkillsCommand(pi as any, store as any);
-    assert.strictEqual(commands.length, 1);
+    assert.deepStrictEqual(commands.map((command) => command.name), ["memory-skills", "memory-skill-approve"]);
 
     await commands[0].handler({}, {
       hasUI: false,
@@ -823,5 +825,40 @@ describe("registerSkillsCommand", () => {
     assert.ok(notifications[0].message.includes("read-only list fallback"));
     assert.strictEqual(notifications[1].severity, "info");
     assert.ok(notifications[1].message.includes("Procedural Skills"));
+  });
+});
+
+describe("registerSkillApproveCommand", () => {
+  it("parses <skill_id> [approved_by] with operator as the default approver", () => {
+    assert.deepStrictEqual(parseSkillApproveArgs("global:x"), { skillId: "global:x", approvedBy: "operator" });
+    assert.deepStrictEqual(parseSkillApproveArgs("  global:x  Radu Irbe "), { skillId: "global:x", approvedBy: "Radu Irbe" });
+    assert.strictEqual(parseSkillApproveArgs("   "), null);
+  });
+
+  it("approves through the store and lists staged skills without arguments", async () => {
+    const commands: Array<{ name: string; handler: Function }> = [];
+    const notifications: string[] = [];
+    const approvals: Array<[string, string]> = [];
+    const store = {
+      loadIndex: async () => [{ skillId: "global:a" }, { skillId: "global:b" }],
+      loadSkill: async (id: string) => ({ skillId: id, status: id === "global:a" ? "staged" : "approved" }),
+      approve: async (id: string, by: string) => {
+        approvals.push([id, by]);
+        return { success: true, message: `Skill '${id}' approved by ${by} on 2026-12-10.` };
+      },
+    };
+    registerSkillApproveCommand({
+      registerCommand: (name: string, opts: { handler: Function }) => commands.push({ name, handler: opts.handler }),
+    } as any, store as any);
+    const ctx = { ui: { notify: (message: string) => notifications.push(message) } };
+
+    assert.strictEqual(commands[0].name, "memory-skill-approve");
+    await commands[0].handler("", ctx);
+    assert.ok(notifications[0].includes("global:a"));
+    assert.ok(!notifications[0].includes("global:b"));
+
+    await commands[0].handler("global:a operator (D-121)", ctx);
+    assert.deepStrictEqual(approvals, [["global:a", "operator (D-121)"]]);
+    assert.ok(notifications[1].startsWith("✅"));
   });
 });
