@@ -10,6 +10,32 @@ import * as path from "node:path";
 import * as os from "node:os";
 import * as fs from "node:fs/promises";
 
+/** Convention fields skill_manage create needs (skills/CONVENTION.md). */
+const CONVENTION_FIELDS = {
+  triggers: ["run the test skill", "test skill please"],
+  side_effects: "writes-local",
+  provenance: ["session 2026-12-10: unit test", "maturity: observed-once"],
+  eval_cases: [
+    { kind: "dispatch+", scenario: "'run the test skill'", required: "Selects the skill", prohibited: "Ignoring it" },
+    { kind: "dispatch+", scenario: "'test skill please'", required: "Selects the skill", prohibited: "Ignoring it" },
+    { kind: "dispatch-", scenario: "'write a poem'", required: "Does not select the skill", prohibited: "Selecting it" },
+    { kind: "behaviour", scenario: "Step 1 fails", required: "Stop and report", prohibited: "Skipping to step 2" },
+    { kind: "behaviour", scenario: "Step 2 passes", required: "Run verification", prohibited: "Claiming done early" },
+  ],
+};
+
+/** A raw body with every convention section in order. */
+function conventionBody(procedure: string): string {
+  return [
+    "## When to Use", "When testing.", "",
+    "## When NOT to Use", "In production.", "",
+    "## Procedure", procedure, "",
+    "## Pitfalls", "- Do not skip steps.", "",
+    "## Verification", "1. Check it.", "",
+    "## Provenance", "- session 2026-12-10: unit test",
+  ].join("\n");
+}
+
 let ROOT_DIR = "";
 let GLOBAL_SKILLS_DIR = "";
 let PROJECT_SKILLS_DIR = "";
@@ -104,7 +130,8 @@ describe("registerSkillTool", () => {
       name: "test-skill",
       description: "A test skill",
       scope: "global",
-      content: "## Procedure\n1. Do it",
+      content: conventionBody("1. Do it"),
+      ...CONVENTION_FIELDS,
     }, undefined, undefined, undefined);
 
     const parsed = JSON.parse(result.content[0].text);
@@ -129,7 +156,9 @@ describe("registerSkillTool", () => {
       name: "debug-typescript-errors",
       description: "Debug TypeScript build failures in this repo",
       scope: "project",
+      ...CONVENTION_FIELDS,
       when_to_use: "Use when the repo's TypeScript build fails locally or in CI.",
+      when_not_to_use: "Lint-only failures.",
       procedure_steps: [
         "Run pnpm tsc --noEmit to get the full error list.",
         "Fix dependency and config errors before leaf-module errors.",
@@ -151,6 +180,8 @@ describe("registerSkillTool", () => {
     assert.match(created?.body || "", /1\. Run pnpm tsc --noEmit/);
     assert.match(created?.body || "", /## Pitfalls/);
     assert.match(created?.body || "", /## Verification/);
+    assert.match(created?.body || "", /## When NOT to Use\nLint-only failures\./);
+    assert.match(created?.body || "", /## Provenance\n- session 2026-12-10: unit test/);
 
     await cleanup();
   });
@@ -169,7 +200,8 @@ describe("registerSkillTool", () => {
       name: "release-app",
       description: "Release this app",
       scope: "project",
-      content: "## Procedure\n1. Run pnpm build",
+      content: conventionBody("1. Run pnpm build"),
+      ...CONVENTION_FIELDS,
     }, undefined, undefined, undefined);
 
     const parsed = JSON.parse(result.content[0].text);

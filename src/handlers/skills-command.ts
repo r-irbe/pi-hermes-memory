@@ -1331,4 +1331,52 @@ export function registerSkillsCommand(pi: ExtensionAPI, store: SkillStore): void
       }
     },
   });
+
+  registerSkillApproveCommand(pi, store);
+}
+
+export const MEMORY_SKILL_APPROVE_COMMAND = "memory-skill-approve";
+const DEFAULT_SKILL_APPROVER = "operator";
+
+/** Parse `/memory-skill-approve <skill_id> [approved_by...]`; the approver defaults to "operator". */
+export function parseSkillApproveArgs(args: string | undefined): { skillId: string; approvedBy: string } | null {
+  const [skillId, ...approver] = (args ?? "").trim().split(/\s+/).filter(Boolean);
+  if (!skillId) return null;
+  return { skillId, approvedBy: approver.join(" ") || DEFAULT_SKILL_APPROVER };
+}
+
+async function listStagedSkillIds(store: SkillStore): Promise<string[]> {
+  const staged: string[] = [];
+  for (const skill of await store.loadIndex()) {
+    const doc = await store.loadSkill(skill.skillId);
+    if (doc && doc.status === "staged") staged.push(skill.skillId);
+  }
+  return staged;
+}
+
+/**
+ * Operator-only promotion of a staged skill to approved (skills convention,
+ * OD-4). It is a slash command, so the agent cannot call it via skill_manage.
+ */
+export function registerSkillApproveCommand(pi: ExtensionAPI, store: SkillStore): void {
+  pi.registerCommand(MEMORY_SKILL_APPROVE_COMMAND, {
+    description: "Approve a staged procedural skill: /memory-skill-approve <skill_id> [approved_by]",
+    handler: async (args, ctx: ExtensionCommandContext) => {
+      const parsed = parseSkillApproveArgs(args);
+      if (!parsed) {
+        const staged = await listStagedSkillIds(store);
+        ctx.ui.notify(
+          [
+            `Usage: /${MEMORY_SKILL_APPROVE_COMMAND} <skill_id> [approved_by]  (approved_by defaults to "${DEFAULT_SKILL_APPROVER}")`,
+            staged.length > 0 ? `Staged skills:\n${staged.map((id) => `  ${id}`).join("\n")}` : "No staged skills.",
+          ].join("\n"),
+          "info",
+        );
+        return;
+      }
+
+      const result = await store.approve(parsed.skillId, parsed.approvedBy);
+      ctx.ui.notify(result.success ? `✅ ${result.message}` : `❌ ${result.error}`, result.success ? "info" : "warning");
+    },
+  });
 }

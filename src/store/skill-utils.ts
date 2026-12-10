@@ -71,6 +71,31 @@ function yamlDoubleQuoted(value: string): string {
   return JSON.stringify(value);
 }
 
+/** Line range of `key` (its line plus indented continuation lines) in raw frontmatter lines. */
+function frontmatterKeyRange(lines: string[], key: string): [number, number] | null {
+  const start = lines.findIndex((line) => line.startsWith(`${key}:`));
+  if (start < 0) return null;
+  let end = start + 1;
+  while (end < lines.length && /^\s/.test(lines[end])) end++;
+  return [start, end];
+}
+
+function replaceFrontmatterKey(lines: string[], key: string, replacement: string[]): string[] {
+  const range = frontmatterKeyRange(lines, key);
+  if (!range) return [...lines, ...replacement];
+  return [...lines.slice(0, range[0]), ...replacement, ...lines.slice(range[1])];
+}
+
+/** Set an unmanaged scalar key (e.g. side_effects, last_reviewed) in raw frontmatter lines. */
+export function setFrontmatterScalar(lines: string[], key: string, value: string, quoted = false): string[] {
+  return replaceFrontmatterKey(lines, key, [`${key}: ${quoted ? yamlDoubleQuoted(value) : value}`]);
+}
+
+/** Set an unmanaged block-list key (e.g. provenance) in raw frontmatter lines. */
+export function setFrontmatterList(lines: string[], key: string, items: string[]): string[] {
+  return replaceFrontmatterKey(lines, key, [`${key}:`, ...items.map((item) => `  - ${yamlDoubleQuoted(item)}`)]);
+}
+
 export function formatFrontmatter(
   doc: Pick<SkillDocument, "name" | "displayName" | "description" | "created" | "updated" | "body">
     & { version: string | number; status?: SkillStatus; approvedBy?: string; approvedOn?: string; extraFrontmatter?: string[] },

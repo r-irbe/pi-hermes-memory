@@ -17,10 +17,19 @@ import {
   jaccardSimilarity,
   parseFrontmatter,
   parseSkillId,
+  setFrontmatterList,
+  setFrontmatterScalar,
   slugify,
   today,
   tokenizeForSimilarity,
 } from "./skill-utils.js";
+import {
+  checkSkillContract,
+  formatContractFindings,
+  formatEvalMarkdown,
+  type SkillContractFinding,
+  type SkillContractInput,
+} from "./skill-contract.js";
 import type { SkillDocument, SkillIndex, SkillResult, SkillScope } from "../types.js";
 import { AGENT_ROOT } from "../paths.js";
 
@@ -48,6 +57,51 @@ export interface LegacySkillMigrationResult {
   migrated: number;
   skipped: number;
   warnings: string[];
+}
+
+/** Convention eval file of a directory-form skill (`<slug>/evals/eval.md`); null for flat `.md` skills. */
+function evalPathFor(skillPath: string): string | null {
+  return path.basename(skillPath) === "SKILL.md" ? path.join(path.dirname(skillPath), "evals", "eval.md") : null;
+}
+
+/** Directory name the convention compares `name` against. */
+function contractDirName(skillPath: string): string {
+  return path.basename(skillPath) === "SKILL.md"
+    ? path.basename(path.dirname(skillPath))
+    : path.basename(skillPath, ".md");
+}
+
+async function readOptional(filePath: string | null): Promise<string | null> {
+  if (!filePath) return null;
+  try {
+    return await fs.readFile(filePath, "utf-8");
+  } catch {
+    return null;
+  }
+}
+
+/** Apply contract inputs (side_effects, provenance) to unmanaged frontmatter lines. */
+function applyContractFrontmatter(extraFrontmatter: string[], contract: SkillContractInput | undefined): string[] {
+  let lines = extraFrontmatter;
+  if (contract?.sideEffects) lines = setFrontmatterScalar(lines, "side_effects", contract.sideEffects);
+  if (contract?.provenance && contract.provenance.length > 0) lines = setFrontmatterList(lines, "provenance", contract.provenance);
+  return lines;
+}
+
+function contractScanText(contract: SkillContractInput | undefined): string {
+  if (!contract) return "";
+  const evalText = (contract.evalCases ?? []).map((c) => `${c.scenario} ${c.required} ${c.prohibited}`).join(" ");
+  return `${(contract.provenance ?? []).join(" ")} ${evalText}`;
+}
+
+function contractRejection(prefix: string, findings: SkillContractFinding[]): SkillResult {
+  const lines = formatContractFindings(findings);
+  return {
+    success: false,
+    error: `${prefix}: it does not meet the skills convention (${lines.join("; ")}).`,
+    conflictType: "contract",
+    contractFindings: lines,
+  };
 }
 
 const LIST_SECTIONS = new Set(["procedure", "pitfalls", "verification"]);
@@ -368,7 +422,17 @@ export class SkillStore {
     return this.readLocation(location);
   }
 
-  async create(name: string, description: string, body: string, scope?: SkillScope): Promise<SkillResult> {
+  /**
+   * Create a staged agent-lesson skill. With `contract`, the skill must pass the
+   * convention check (ops skills/validate_skills.py codes) or nothing is written.
+   */
+  async create(
+    name: string,
+    description: string,
+    body: string,
+    scope?: SkillScope,
+    contract?: SkillContractInput,
+  ): Promise<SkillResult> {
     name = name.trim();
     description = description.trim();
     body = body.trim();
@@ -377,7 +441,7 @@ export class SkillStore {
     if (!description) return { success: false, error: "Skill description is required." };
     if (!body) return { success: false, error: "Skill body is required." };
 
-    const scanError = scanContent(`${name} ${description} ${body}`);
+    const scanError = scanContent(`${name} ${description} ${body} ${contractScanText(contract)}`);
     if (scanError) return { success: false, error: scanError };
 
     const slug = slugify(name);
@@ -441,12 +505,11 @@ export class SkillStore {
     }
 
     const filePath = path.join(root, slug, "SKILL.md");
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
 
     const displayName = name;
     const storedName = slug;
     const stamp = today();
-    await this.atomicWrite(filePath, formatFrontmatter({
+    const markdown = formatFrontmatter({
       name: storedName,
       displayName,
       description,
@@ -455,15 +518,25 @@ export class SkillStore {
       created: stamp,
       updated: stamp,
       body,
-      extraFrontmatter: [
+      extraFrontmatter: applyContractFrontmatter([
         `scope: ${resolvedScope === "global" ? "global" : `project:${this.projectName}`}`,
         "origin: agent-lesson",
-      ],
-    }));
+      ], contract),
+    });
+    const evalMarkdown = contract?.evalCases ? formatEvalMarkdown(slug, contract.evalCases) : null;
+
+    if (contract) {
+      const findings = checkSkillContract(markdown, slug, evalMarkdown);
+      if (findings.length > 0) return contractRejection(`Skill '${slug}' was not created`, findings);
+    }
+
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await this.atomicWrite(filePath, markdown);
+    if (evalMarkdown !== null) await this.atomicWrite(evalPathFor(filePath)!, evalMarkdown);
 
     return {
       success: true,
-      message: `Skill '${displayName}' created as a ${resolvedScope} skill.`,
+      message: `Skill '${displayName}' created as a staged ${resolvedScope} skill.`,
       fileName: path.basename(filePath),
       skillId,
       scope: resolvedScope,
@@ -471,7 +544,8 @@ export class SkillStore {
     };
   }
 
-  async patch(skillId: string, section: string, newContent: string): Promise<SkillResult> {
+  /** `provenance` also replaces the frontmatter list when the Provenance section is patched. */
+  async patch(skillId: string, section: string, newContent: string, provenance?: string[]): Promise<SkillResult> {
     const sectionName = normalizeSectionName(section);
     if (!sectionName) return { success: false, error: "section is required for patch." };
 
@@ -514,7 +588,7 @@ export class SkillStore {
       }
     }
 
-    await this.atomicWrite(doc.path, formatFrontmatter({
+    const written = await this.writeAgentEdit(doc, formatFrontmatter({
       name: doc.name,
       displayName: doc.displayName,
       description: doc.description,
@@ -523,24 +597,26 @@ export class SkillStore {
       created: doc.created,
       updated: today(),
       body: result.join("\n").trim(),
-      extraFrontmatter: doc.extraFrontmatter,
-    }));
+      extraFrontmatter: applyContractFrontmatter(doc.extraFrontmatter, { provenance }),
+    }), null);
+    if ("error" in written) return written.error;
 
     return {
       success: true,
-      message: `Skill '${doc.displayName || doc.name}' section '${sectionName}' updated.`,
+      message: `Skill '${doc.displayName || doc.name}' section '${sectionName}' updated (status: staged).`,
       fileName: doc.fileName,
       skillId: doc.skillId,
       scope: doc.scope,
       path: doc.path,
+      ...written.findings,
     };
   }
 
-  async edit(skillId: string, description: string, body: string): Promise<SkillResult> {
+  async edit(skillId: string, description: string, body: string, contract?: SkillContractInput): Promise<SkillResult> {
     description = description.trim();
     body = body.trim();
 
-    if (!description && !body) {
+    if (!description && !body && !contract) {
       return { success: false, error: "At least one of description or body is required." };
     }
 
@@ -549,10 +625,11 @@ export class SkillStore {
 
     const newDescription = description || doc.description;
     const newBody = body || doc.body;
-    const scanError = scanContent(`${newDescription} ${newBody}`);
+    const scanError = scanContent(`${newDescription} ${newBody} ${contractScanText(contract)}`);
     if (scanError) return { success: false, error: scanError };
 
-    await this.atomicWrite(doc.path, formatFrontmatter({
+    const evalMarkdown = contract?.evalCases ? formatEvalMarkdown(contractDirName(doc.path), contract.evalCases) : null;
+    const written = await this.writeAgentEdit(doc, formatFrontmatter({
       name: doc.name,
       displayName: doc.displayName,
       description: newDescription,
@@ -561,17 +638,103 @@ export class SkillStore {
       created: doc.created,
       updated: today(),
       body: newBody,
-      extraFrontmatter: doc.extraFrontmatter,
-    }));
+      extraFrontmatter: applyContractFrontmatter(doc.extraFrontmatter, contract),
+    }), evalMarkdown);
+    if ("error" in written) return written.error;
 
     return {
       success: true,
-      message: `Skill '${doc.displayName || doc.name}' updated.`,
+      message: `Skill '${doc.displayName || doc.name}' updated (status: staged).`,
+      fileName: doc.fileName,
+      skillId: doc.skillId,
+      scope: doc.scope,
+      path: doc.path,
+      ...written.findings,
+    };
+  }
+
+  /**
+   * Operator promotion (skills/CONVENTION.md section 5): set status approved,
+   * approved_by, approved_on and last_reviewed. Refused unless the approved
+   * skill passes the convention check. Not reachable from skill_manage.
+   */
+  async approve(skillId: string, approvedBy: string): Promise<SkillResult> {
+    approvedBy = approvedBy.trim();
+    if (!approvedBy) return { success: false, error: "approved_by is required to approve a skill." };
+
+    const doc = await this.loadSkill(skillId);
+    if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
+
+    const stamp = today();
+    const markdown = formatFrontmatter({
+      name: doc.name,
+      displayName: doc.displayName,
+      description: doc.description,
+      version: doc.semver,
+      status: "approved",
+      approvedBy,
+      approvedOn: stamp,
+      created: doc.created,
+      updated: doc.updated,
+      body: doc.body,
+      extraFrontmatter: setFrontmatterScalar(doc.extraFrontmatter, "last_reviewed", stamp, true),
+    });
+    const findings = checkSkillContract(markdown, contractDirName(doc.path), await readOptional(evalPathFor(doc.path)));
+    if (findings.length > 0) return contractRejection(`Skill '${skillId}' was not approved`, findings);
+
+    await this.atomicWrite(doc.path, markdown);
+    return {
+      success: true,
+      message: `Skill '${doc.displayName || doc.name}' approved by ${approvedBy} on ${stamp}.`,
       fileName: doc.fileName,
       skillId: doc.skillId,
       scope: doc.scope,
       path: doc.path,
     };
+  }
+
+  /**
+   * Write an agent edit. A skill that met the convention must still meet it
+   * afterwards (the write is refused otherwise); a legacy skill is written and
+   * its remaining convention findings are returned.
+   */
+  private async writeAgentEdit(
+    doc: SkillDocument,
+    markdown: string,
+    evalMarkdown: string | null,
+  ): Promise<{ error: SkillResult } | { findings: Pick<SkillResult, "contractFindings"> }> {
+    const dirName = contractDirName(doc.path);
+    const evalPath = evalPathFor(doc.path);
+    const currentEval = await readOptional(evalPath);
+    const currentRaw = await readOptional(doc.path);
+    const before = currentRaw === null ? [] : checkSkillContract(currentRaw, dirName, currentEval);
+    const after = checkSkillContract(markdown, dirName, evalMarkdown ?? currentEval);
+    if (before.length === 0 && after.length > 0) {
+      return { error: contractRejection(`Skill '${doc.skillId}' meets the skills convention; this edit was not written`, after) };
+    }
+    if (evalMarkdown !== null && !evalPath) {
+      return { error: { success: false, error: `Skill '${doc.skillId}' is a flat .md skill; eval_cases need a <slug>/SKILL.md skill.` } };
+    }
+
+    await this.atomicWrite(doc.path, markdown);
+    if (evalMarkdown !== null && evalPath) await this.atomicWrite(evalPath, evalMarkdown);
+    return { findings: after.length > 0 ? { contractFindings: formatContractFindings(after) } : {} };
+  }
+
+  /** Move `<skill>/evals/eval.md` along with its SKILL.md. */
+  private async moveEvalFile(fromSkillPath: string, toSkillPath: string): Promise<void> {
+    const fromEval = evalPathFor(fromSkillPath);
+    const toEval = evalPathFor(toSkillPath);
+    if (!fromEval || !toEval || !await exists(fromEval)) return;
+    await fs.mkdir(path.dirname(toEval), { recursive: true });
+    try {
+      await fs.rename(fromEval, toEval);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EXDEV") throw error;
+      await fs.copyFile(fromEval, toEval);
+      await fs.unlink(fromEval);
+    }
+    await this.removeEmptyParents(path.dirname(fromEval), path.dirname(fromSkillPath));
   }
 
   async move(skillId: string, targetScope: SkillScope): Promise<SkillResult> {
@@ -640,6 +803,7 @@ export class SkillStore {
     // Same-filesystem move: use rename first for atomicity and to avoid duplicate windows.
     try {
       await fs.rename(doc.path, targetPath);
+      await this.moveEvalFile(doc.path, targetPath);
 
       if (path.basename(doc.path) === "SKILL.md") {
         await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
@@ -681,6 +845,7 @@ export class SkillStore {
 
     try {
       await fs.unlink(doc.path);
+      await this.moveEvalFile(doc.path, targetPath);
       if (path.basename(doc.path) === "SKILL.md") {
         await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
       }
@@ -720,6 +885,11 @@ export class SkillStore {
     if (!doc) return { success: false, error: `Skill '${skillId}' not found.` };
 
     await fs.unlink(doc.path);
+    const evalPath = evalPathFor(doc.path);
+    if (evalPath && await exists(evalPath)) {
+      await fs.unlink(evalPath);
+      await this.removeEmptyParents(path.dirname(evalPath), path.dirname(doc.path));
+    }
     if (path.basename(doc.path) === "SKILL.md") {
       await this.removeEmptyParents(path.dirname(doc.path), this.getScopeRoot(doc.scope));
     }

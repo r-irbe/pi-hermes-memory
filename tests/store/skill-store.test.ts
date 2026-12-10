@@ -85,7 +85,10 @@ describe("SkillStore", { concurrency: 1 }, () => {
       assert.ok(raw.includes('name: "debug-typescript-errors"'));
       assert.ok(raw.includes('display_name: "Debug TypeScript Errors"'));
       assert.ok(raw.includes('description: "Step-by-step approach to debugging TS errors"'));
-      assert.ok(raw.includes("version: 1"));
+      assert.ok(raw.includes('version: "1.0.0"'));
+      assert.ok(raw.includes("status: staged"));
+      assert.ok(raw.includes("scope: global"));
+      assert.ok(raw.includes("origin: agent-lesson"));
       assert.ok(raw.includes("## Procedure"));
     });
 
@@ -349,7 +352,7 @@ describe("SkillStore", { concurrency: 1 }, () => {
       const doc = await store.loadSkill(created.skillId!);
       assert.ok(doc!.body.includes("## Verification"));
       assert.ok(doc!.body.includes("Run the tests"));
-      assert.strictEqual(doc!.version, 2);
+      assert.strictEqual(doc!.semver, "1.0.1");
     });
 
     it("coerces JSON string arrays into ordered Procedure steps", async () => {
@@ -422,7 +425,7 @@ describe("SkillStore", { concurrency: 1 }, () => {
       assert.strictEqual(doc!.description, "new desc");
       assert.ok(doc!.body.includes("## New Body"));
       assert.ok(!doc!.body.includes("## Old Body"));
-      assert.strictEqual(doc!.version, 2);
+      assert.strictEqual(doc!.semver, "1.1.0");
     });
   });
 

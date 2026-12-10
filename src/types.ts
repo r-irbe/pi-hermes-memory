@@ -264,9 +264,11 @@ export interface SkillResult {
   skillId?: string;
   scope?: SkillScope;
   path?: string;
-  conflictType?: "duplicate" | "similar" | "name-collision" | "scope-conflict";
+  conflictType?: "duplicate" | "similar" | "name-collision" | "scope-conflict" | "contract";
   similarSkillIds?: string[];
   suggestedAction?: "patch" | "update" | "rename";
+  /** Skills-convention findings (`SK-*` codes) for a rejected write or a legacy skill written anyway */
+  contractFindings?: string[];
 }
 
 /**

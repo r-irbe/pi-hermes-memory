@@ -8,6 +8,14 @@ import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { SkillStore } from "../store/skill-store.js";
 import { SKILL_TOOL_DESCRIPTION } from "../constants.js";
+import {
+  SKILL_EVAL_KINDS,
+  SKILL_SIDE_EFFECTS,
+  describeWithTriggers,
+  type SkillContractInput,
+  type SkillEvalCase,
+  type SkillSideEffects,
+} from "../store/skill-contract.js";
 import { createSharedToolResultRenderer } from "./shared-output-view.js";
 import { skillResultView } from "./tool-result-views.js";
 
@@ -28,16 +36,35 @@ function formatBulletList(items: string[], fallback: string): string {
   return items.map((item) => `- ${item}`).join("\n");
 }
 
+function normalizeEvalCases(value: unknown): SkillEvalCase[] {
+  if (!Array.isArray(value)) return [];
+  const kinds = new Set<string>(SKILL_EVAL_KINDS);
+  return value
+    .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+    .filter((item) => typeof item.kind === "string" && kinds.has(item.kind))
+    .map((item) => ({
+      kind: item.kind as SkillEvalCase["kind"],
+      scenario: typeof item.scenario === "string" ? item.scenario.trim() : "",
+      required: typeof item.required === "string" ? item.required.trim() : "",
+      prohibited: typeof item.prohibited === "string" ? item.prohibited.trim() : "",
+    }))
+    .filter((item) => item.scenario && item.required && item.prohibited);
+}
+
+/** Section order follows the skills convention (When to Use ... Provenance). */
 function buildStructuredSkillBody(
   whenToUse: string,
+  whenNotToUse: string,
   procedureSteps: string[],
   pitfalls: string[],
   verificationSteps: string[],
+  provenance: string[],
 ): string {
   return [
     "## When to Use",
     whenToUse,
     "",
+    ...(whenNotToUse ? ["## When NOT to Use", whenNotToUse, ""] : []),
     "## Procedure",
     formatOrderedList(procedureSteps),
     "",
@@ -46,6 +73,7 @@ function buildStructuredSkillBody(
     "",
     "## Verification",
     formatOrderedList(verificationSteps),
+    ...(provenance.length > 0 ? ["", "## Provenance", formatBulletList(provenance, "")] : []),
   ].join("\n");
 }
 
@@ -85,6 +113,28 @@ const SKILL_TOOL_PARAMETERS = Type.Object({
   verification_steps: Type.Optional(Type.Array(Type.String(), {
     description: "Structured create/update/edit field, or structured patch body when section is 'Verification'.",
   })),
+  when_not_to_use: Type.Optional(Type.String({
+    description: "Structured create/update/edit field, or structured patch body when section is 'When NOT to Use'. Near-miss situations and what to use instead. Required for create.",
+  })),
+  triggers: Type.Optional(Type.Array(Type.String(), {
+    description: "Two or more phrases a user would type; appended to description as \"Triggers: '...'\". Required for create unless description already has them. No single quotes inside a phrase.",
+  })),
+  side_effects: Type.Optional(StringEnum(SKILL_SIDE_EFFECTS, {
+    description: "Required for create: what following the skill does — read-only, writes-local, writes-remote, or destructive.",
+  })),
+  provenance: Type.Optional(Type.Array(Type.String(), {
+    description: "Required for create: evidence pointers (session, commit, decision id) plus a 'maturity: observed-once|repeated|reviewed' item. Written to frontmatter and the ## Provenance section; on patch with section 'Provenance' it replaces that section.",
+  })),
+  eval_cases: Type.Optional(Type.Array(Type.Object({
+    kind: StringEnum(SKILL_EVAL_KINDS, {
+      description: "dispatch+ = prompt that must select the skill; dispatch- = near-miss that must not; behaviour = situation with a required action.",
+    }),
+    scenario: Type.String({ description: "The prompt or situation a fresh reviewer sees." }),
+    required: Type.String({ description: "Behaviour that must happen." }),
+    prohibited: Type.String({ description: "Inference or shortcut that must not happen." }),
+  }), {
+    description: "Required for create; replaces evals/eval.md on update. At least 2 dispatch+, 1 dispatch- and 2 behaviour cases.",
+  })),
 }, { additionalProperties: false });
 
 export const SKILL_MANAGE_TOOL_NAME = "skill_manage";
@@ -99,7 +149,8 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
       "Use the skill_manage tool after completing complex tasks that required trial and error or multiple tool calls.",
       "Use 'create' to save a new reusable procedure, 'patch' to update a section of an existing skill by skill_id, and 'update' for a full rewrite.",
       "Scope is required on create: choose scope='global' for transferable procedures and scope='project' when the workflow depends on this repo's paths, scripts, conventions, or deploy steps.",
-      "Prefer structured fields for create/update/patch: when_to_use, procedure_steps, pitfalls, and verification_steps. The tool renders valid SKILL.md sections for you. Put the trigger signals a user would type in 'description' — Pi indexes skills by that field alone.",
+      "Prefer structured fields for create/update/patch: when_to_use, when_not_to_use, procedure_steps, pitfalls, and verification_steps. The tool renders valid SKILL.md sections for you. Put the trigger signals a user would type in 'description' and 'triggers' — Pi indexes skills by description alone.",
+      "Create also requires triggers, side_effects, provenance and eval_cases (skills convention). New and edited skills are written as status: staged; only the operator approves them.",
       "For patch, pass section plus the matching structured field (e.g. section='Procedure' with procedure_steps). Avoid free-form content that is a JSON array/object string.",
       "Prefer 'update' for multi-section rewrites when patch content would be large or format-unstable.",
       "Use 'view' before patching or updating when you need to inspect an existing skill.",
@@ -120,6 +171,11 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
         procedure_steps?: unknown;
         pitfalls?: unknown;
         verification_steps?: unknown;
+        when_not_to_use?: string;
+        triggers?: unknown;
+        side_effects?: SkillSideEffects;
+        provenance?: unknown;
+        eval_cases?: unknown;
       };
       const {
         action,
@@ -133,13 +189,32 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
         procedure_steps,
         pitfalls,
         verification_steps,
+        when_not_to_use,
+        triggers,
+        side_effects,
+        provenance,
+        eval_cases,
       } = skillParams;
 
       const whenToUse = typeof when_to_use === "string" ? when_to_use.trim() : "";
       const procedureSteps = normalizeTextList(procedure_steps);
       const pitfallItems = normalizeTextList(pitfalls);
       const verificationSteps = normalizeTextList(verification_steps);
+      const whenNotToUse = typeof when_not_to_use === "string" ? when_not_to_use.trim() : "";
+      const triggerItems = normalizeTextList(triggers);
+      const provenanceItems = normalizeTextList(provenance);
+      const evalCases = normalizeEvalCases(eval_cases);
       const hasStructuredBody = Boolean(whenToUse) || procedureSteps.length > 0 || pitfallItems.length > 0 || verificationSteps.length > 0;
+      const contractInput: SkillContractInput = {
+        ...(side_effects ? { sideEffects: side_effects } : {}),
+        ...(provenanceItems.length > 0 ? { provenance: provenanceItems } : {}),
+        ...(evalCases.length > 0 ? { evalCases } : {}),
+      };
+      const hasContractInput = Object.keys(contractInput).length > 0;
+      const fail = (error: string) => ({
+        content: [{ type: "text" as const, text: JSON.stringify({ success: false, error }) }],
+        details: {},
+      });
 
       const buildBodyOrError = () => {
         if (content?.trim()) return { body: content.trim() };
@@ -158,7 +233,7 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
           return { error: "verification_steps is required when content is omitted." };
         }
         return {
-          body: buildStructuredSkillBody(whenToUse, procedureSteps, pitfallItems, verificationSteps),
+          body: buildStructuredSkillBody(whenToUse, whenNotToUse, procedureSteps, pitfallItems, verificationSteps, provenanceItems),
         };
       };
 
@@ -190,7 +265,12 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
               details: {},
             };
           }
-          result = await store.create(name, description, createBodyResult.body, scope);
+          if (!side_effects) return fail("side_effects is required for 'create' action: read-only, writes-local, writes-remote, or destructive.");
+          if (provenanceItems.length === 0) return fail("provenance is required for 'create' action: evidence pointers plus a 'maturity: ...' item.");
+          if (evalCases.length === 0) return fail("eval_cases is required for 'create' action: at least 2 dispatch+, 1 dispatch- and 2 behaviour cases.");
+          const createDescription = describeWithTriggers(description, triggerItems);
+          if ("error" in createDescription) return fail(createDescription.error);
+          result = await store.create(name, createDescription.description, createBodyResult.body, scope, contractInput);
           break;
 
         case "view":
@@ -238,6 +318,10 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
             patchContent = formatOrderedList(verificationSteps);
           } else if ((sectionKey === "when to use" || sectionKey === "when_to_use") && whenToUse) {
             patchContent = whenToUse;
+          } else if ((sectionKey === "when not to use" || sectionKey === "when_not_to_use") && whenNotToUse) {
+            patchContent = whenNotToUse;
+          } else if (sectionKey === "provenance" && provenanceItems.length > 0) {
+            patchContent = formatBulletList(provenanceItems, "");
           } else if (!patchContent && hasStructuredBody) {
             // Allow a single structured field even if section name is non-standard.
             if (procedureSteps.length > 0 && pitfallItems.length === 0 && verificationSteps.length === 0 && !whenToUse) {
@@ -275,7 +359,12 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
             };
           }
 
-          result = await store.patch(skill_id, section, patchContent);
+          result = await store.patch(
+            skill_id,
+            section,
+            patchContent,
+            sectionKey === "provenance" && provenanceItems.length > 0 ? provenanceItems : undefined,
+          );
           break;
         }
 
@@ -289,9 +378,15 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
             };
           }
           const updateBodyResult = buildBodyOrError();
-          const nextDescription = description?.trim() || "";
+          let nextDescription = description?.trim() || "";
+          if (triggerItems.length > 0) {
+            const base = nextDescription || (await store.loadSkill(skill_id))?.description || "";
+            const withTriggers = describeWithTriggers(base, triggerItems);
+            if ("error" in withTriggers) return fail(withTriggers.error);
+            nextDescription = withTriggers.description;
+          }
           const nextBody = updateBodyResult.body ?? content?.trim() ?? "";
-          if (!nextDescription && !nextBody) {
+          if (!nextDescription && !nextBody && !hasContractInput) {
             return {
               content: [{ type: "text", text: JSON.stringify({ success: false, error: `Provide description, content, or structured fields for '${updateActionLabel}'.` }) }],
               details: {},
@@ -303,7 +398,7 @@ export function registerSkillTool(pi: ExtensionAPI, store: SkillStore): void {
               details: {},
             };
           }
-          result = await store.edit(skill_id, nextDescription, nextBody);
+          result = await store.edit(skill_id, nextDescription, nextBody, hasContractInput ? contractInput : undefined);
           break;
         }
 
