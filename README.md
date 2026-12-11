@@ -456,6 +456,7 @@ This means skills build up naturally over time without you having to ask.
 |---|---|
 | `/memory-insights` | Shows everything stored in memory and user profile |
 | `/memory-skills` | Opens an interactive skills manager for search, multi-select, move, and delete |
+| `/memory-skill-approve` | Operator approval of a staged skill (r-irbe fork, interactive TUI only; see below) |
 | `/memory-consolidate` | Manually trigger memory consolidation to free space |
 | `/memory-interview` | Answer a few questions to pre-fill your user profile |
 | `/memory-switch-project` | List all project memories and their entry counts |
@@ -463,6 +464,23 @@ This means skills build up naturally over time without you having to ask.
 | `/memory-sync-markdown` | Backfill Markdown memories into the SQLite search store |
 | `/memory-preview-context` | Preview the memory policy or legacy memory blocks appended to the system prompt |
 | `/learn-memory-tool` | Skill that teaches users how to use the memory system |
+
+### `/memory-skill-approve` (r-irbe fork)
+
+`/memory-skill-approve <skill_id> [approved_by]` sets a staged skill to
+`status: approved` with `approved_by`, `approved_on` and `last_reviewed`.
+It runs only in interactive pi (`ctx.mode === "tui"`) and refuses in print,
+JSON and RPC mode, so an agent cannot run it through `pi -p`. Before it
+writes, it asks the operator to confirm in a dialog that shows the skill id,
+the name, a diff summary of the fields that change, and `approved_by`.
+`skill_manage` has no approve action.
+
+This guards the approval command, not the skill files. An agent with file
+tools (`write`, `edit`, `bash`) can still edit a `SKILL.md` directly,
+including its `status` and `approved_*` lines. When you review or approve
+skills, check the git/diff state of the skill directories, for example with
+`git -C <skills dir> diff` if they are under version control, rather than
+trusting `status: approved` on its own.
 
 ### `/memory-insights` Output
 

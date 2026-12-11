@@ -6,9 +6,36 @@ import { describe, it } from "node:test";
 import * as assert from "node:assert/strict";
 import { registerSkillTool, SKILL_MANAGE_TOOL_NAME } from "../../src/tools/skill-tool.js";
 import { SkillStore } from "../../src/store/skill-store.js";
+import { checkSkillContract } from "../../src/store/skill-contract.js";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as fs from "node:fs/promises";
+
+/** Convention fields skill_manage create needs (skills/CONVENTION.md). */
+const CONVENTION_FIELDS = {
+  triggers: ["run the test skill", "test skill please"],
+  side_effects: "writes-local",
+  provenance: ["session 2026-12-10: unit test", "maturity: observed-once"],
+  eval_cases: [
+    { kind: "dispatch+", scenario: "'run the test skill'", required: "Selects the skill", prohibited: "Ignoring it" },
+    { kind: "dispatch+", scenario: "'test skill please'", required: "Selects the skill", prohibited: "Ignoring it" },
+    { kind: "dispatch-", scenario: "'write a poem'", required: "Does not select the skill", prohibited: "Selecting it" },
+    { kind: "behaviour", scenario: "Step 1 fails", required: "Stop and report", prohibited: "Skipping to step 2" },
+    { kind: "behaviour", scenario: "Step 2 passes", required: "Run verification", prohibited: "Claiming done early" },
+  ],
+};
+
+/** A raw body with every convention section in order. */
+function conventionBody(procedure: string): string {
+  return [
+    "## When to Use", "When testing.", "",
+    "## When NOT to Use", "In production.", "",
+    "## Procedure", procedure, "",
+    "## Pitfalls", "- Do not skip steps.", "",
+    "## Verification", "1. Check it.", "",
+    "## Provenance", "- session 2026-12-10: unit test",
+  ].join("\n");
+}
 
 let ROOT_DIR = "";
 let GLOBAL_SKILLS_DIR = "";
@@ -104,7 +131,8 @@ describe("registerSkillTool", () => {
       name: "test-skill",
       description: "A test skill",
       scope: "global",
-      content: "## Procedure\n1. Do it",
+      content: conventionBody("1. Do it"),
+      ...CONVENTION_FIELDS,
     }, undefined, undefined, undefined);
 
     const parsed = JSON.parse(result.content[0].text);
@@ -129,7 +157,9 @@ describe("registerSkillTool", () => {
       name: "debug-typescript-errors",
       description: "Debug TypeScript build failures in this repo",
       scope: "project",
+      ...CONVENTION_FIELDS,
       when_to_use: "Use when the repo's TypeScript build fails locally or in CI.",
+      when_not_to_use: "Lint-only failures.",
       procedure_steps: [
         "Run pnpm tsc --noEmit to get the full error list.",
         "Fix dependency and config errors before leaf-module errors.",
@@ -151,6 +181,8 @@ describe("registerSkillTool", () => {
     assert.match(created?.body || "", /1\. Run pnpm tsc --noEmit/);
     assert.match(created?.body || "", /## Pitfalls/);
     assert.match(created?.body || "", /## Verification/);
+    assert.match(created?.body || "", /## When NOT to Use\nLint-only failures\./);
+    assert.match(created?.body || "", /## Provenance\n- session 2026-12-10: unit test/);
 
     await cleanup();
   });
@@ -169,7 +201,8 @@ describe("registerSkillTool", () => {
       name: "release-app",
       description: "Release this app",
       scope: "project",
-      content: "## Procedure\n1. Run pnpm build",
+      content: conventionBody("1. Run pnpm build"),
+      ...CONVENTION_FIELDS,
     }, undefined, undefined, undefined);
 
     const parsed = JSON.parse(result.content[0].text);
@@ -177,6 +210,65 @@ describe("registerSkillTool", () => {
     assert.strictEqual(parsed.skillId, "project:demo-project:release-app");
     assert.strictEqual(parsed.scope, "project");
 
+    await cleanup();
+  });
+
+  it("create requires the convention fields side_effects, provenance and eval_cases", async () => {
+    let captured: any;
+    const store = await makeStore();
+    registerSkillTool({ registerTool: (def: any) => { captured = def; } } as any, store);
+    const base = { action: "create", name: "test-skill", description: "A test skill", scope: "global", content: conventionBody("1. Do it") };
+
+    for (const missing of ["side_effects", "provenance", "eval_cases"] as const) {
+      const params: any = { ...base, ...CONVENTION_FIELDS };
+      delete params[missing];
+      const parsed = JSON.parse((await captured.execute("tc-1", params, undefined, undefined, undefined)).content[0].text);
+      assert.strictEqual(parsed.success, false);
+      assert.match(parsed.error, new RegExp(`${missing} is required`));
+    }
+
+    const quoted = JSON.parse((await captured.execute("tc-1", { ...base, ...CONVENTION_FIELDS, triggers: ["don't", "ok"] }, undefined, undefined, undefined)).content[0].text);
+    assert.strictEqual(quoted.success, false);
+    assert.match(quoted.error, /single quote/);
+
+    await cleanup();
+  });
+
+  it("create writes a staged skill and evals/eval.md that pass the skills contract", async () => {
+    let captured: any;
+    const store = await makeStore();
+    registerSkillTool({ registerTool: (def: any) => { captured = def; } } as any, store);
+
+    const parsed = JSON.parse((await captured.execute("tc-1", {
+      action: "create",
+      name: "test-skill",
+      description: "A test skill",
+      scope: "global",
+      when_to_use: "When testing.",
+      when_not_to_use: "In production.",
+      procedure_steps: ["Do it."],
+      pitfalls: ["Do not skip steps."],
+      verification_steps: ["Check it."],
+      ...CONVENTION_FIELDS,
+    }, undefined, undefined, undefined)).content[0].text);
+    assert.strictEqual(parsed.success, true, parsed.error);
+
+    const raw = await fs.readFile(parsed.path, "utf-8");
+    const evalMarkdown = await fs.readFile(path.join(path.dirname(parsed.path), "evals", "eval.md"), "utf-8");
+    assert.deepStrictEqual(checkSkillContract(raw, "test-skill", evalMarkdown), []);
+    assert.ok(raw.includes("status: staged"));
+    assert.ok(raw.includes("Triggers: 'run the test skill', 'test skill please'."));
+
+    await cleanup();
+  });
+
+  it("offers no action that approves a skill", async () => {
+    let captured: any;
+    const store = await makeStore();
+    registerSkillTool({ registerTool: (def: any) => { captured = def; } } as any, store);
+    const actions: string[] = captured.parameters.properties.action.enum;
+    assert.deepStrictEqual([...actions].sort(), ["create", "delete", "edit", "patch", "update", "view"]);
+    assert.strictEqual(captured.parameters.properties.status, undefined);
     await cleanup();
   });
 

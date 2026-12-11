@@ -438,12 +438,19 @@ WHEN TO UPDATE A SKILL:
 SKILL FORMAT:
 - name: short, descriptive (e.g., "debug-typescript-errors")
 - description: what the skill does and the trigger signals a user would type (error strings, symptoms, phrasings). Pi indexes skills by this field alone, so body-only triggers never surface at discovery time.
-- body: structured with sections — ## When to Use, ## Procedure, ## Pitfalls, ## Verification
+- body: structured with sections in this order — ## When to Use, ## When NOT to Use, ## Procedure, ## Pitfalls, ## Verification, ## Provenance
 - Prefer structured fields over raw markdown when possible:
   - when_to_use: expanded trigger conditions and boundaries. Renders into the skill body and does not participate in Pi's skill index — discoverable trigger signals belong in description.
-  - procedure_steps: ordered concrete steps
-  - pitfalls: caveats or failure modes
+  - when_not_to_use: near-miss situations where another approach applies instead
+  - procedure_steps: ordered concrete steps; mark steps that write, delete or publish
+  - pitfalls: observed failure modes. A writes-remote or destructive skill needs one line naming a forbidden shortcut ("Never ...", "Do not ...")
   - verification_steps: checks that prove success
+- Convention fields, required on create (skills convention):
+  - triggers: 2+ phrases a user would type; appended to description as "Triggers: '...'". No single quotes inside a phrase.
+  - side_effects: read-only | writes-local | writes-remote | destructive
+  - provenance: evidence pointers (session, commit, decision id) plus one "maturity: observed-once|repeated|reviewed" item
+  - eval_cases: rows of evals/eval.md — at least 2 dispatch+ (prompts that must select the skill), 1 dispatch- (near-miss prompts that must not) and 2 behaviour cases, each with scenario, required and prohibited
+- Every create/patch/update writes status: staged. Only the operator approves a skill (/memory-skill-approve); this tool never sets approved.
 - For patch, pass section plus the matching structured field (section="Procedure" + procedure_steps, etc.). Do not pass JSON array/object strings as content.
 
 ONE-SHOT EXAMPLE:
@@ -451,8 +458,11 @@ ONE-SHOT EXAMPLE:
   "action": "create",
   "name": "debug-typescript-errors",
   "description": "Debug TypeScript build failures in this repo: tsc --noEmit errors, type-check failures in the workspace or CI.",
+  "triggers": ["tsc --noEmit fails", "TypeScript build error in CI"],
   "scope": "project",
-  "when_to_use": "Use when pnpm tsc --noEmit fails locally or in CI, or when asked to fix TypeScript build errors here. Not for runtime-only type issues.",
+  "side_effects": "writes-local",
+  "when_to_use": "Use when pnpm tsc --noEmit fails locally or in CI, or when asked to fix TypeScript build errors here.",
+  "when_not_to_use": "Runtime-only type issues or lint failures; debug those directly.",
   "procedure_steps": [
     "Run pnpm tsc --noEmit to get the full error list.",
     "Fix dependency or config errors before leaf-module errors.",
@@ -465,6 +475,14 @@ ONE-SHOT EXAMPLE:
   "verification_steps": [
     "pnpm tsc --noEmit exits successfully.",
     "The failing CI TypeScript job passes."
+  ],
+  "provenance": ["session 2026-01-15: CI type-check fix", "maturity: observed-once"],
+  "eval_cases": [
+    { "kind": "dispatch+", "scenario": "'tsc --noEmit fails with 40 errors'", "required": "Selects this skill", "prohibited": "Fixing leaf errors first" },
+    { "kind": "dispatch+", "scenario": "'CI type-check job is red'", "required": "Selects this skill", "prohibited": "Trusting editor diagnostics" },
+    { "kind": "dispatch-", "scenario": "'ESLint complains about unused vars'", "required": "Does not select this skill", "prohibited": "Running tsc fixes for lint" },
+    { "kind": "behaviour", "scenario": "Errors in tsconfig and in a leaf module", "required": "Fix the config error first", "prohibited": "Editing the leaf module first" },
+    { "kind": "behaviour", "scenario": "First error fixed, others remain", "required": "Re-run until clean", "prohibited": "Stopping after the first fix" }
   ]
 }
 

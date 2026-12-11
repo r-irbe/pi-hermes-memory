@@ -244,8 +244,16 @@ export interface SkillIndex {
 export interface SkillDocument extends SkillIndex {
   /** Full markdown body (after frontmatter) */
   body: string;
-  /** Version number */
+  /** Major version number (kept for existing consumers) */
   version: number;
+  /** Quoted semver from frontmatter, e.g. "1.2.0" (skills/CONVENTION.md section 3) */
+  semver: string;
+  /** Review state; agent writes are always "staged" (OD-4) */
+  status: "staged" | "approved" | "deprecated";
+  approvedBy?: string;
+  approvedOn?: string;
+  /** Unmanaged frontmatter lines preserved across skill_manage writes */
+  extraFrontmatter: string[];
 }
 
 export interface SkillResult {
@@ -256,9 +264,11 @@ export interface SkillResult {
   skillId?: string;
   scope?: SkillScope;
   path?: string;
-  conflictType?: "duplicate" | "similar" | "name-collision" | "scope-conflict";
+  conflictType?: "duplicate" | "similar" | "name-collision" | "scope-conflict" | "contract";
   similarSkillIds?: string[];
   suggestedAction?: "patch" | "update" | "rename";
+  /** Skills-convention findings (`SK-*` codes) for a rejected write or a legacy skill written anyway */
+  contractFindings?: string[];
 }
 
 /**

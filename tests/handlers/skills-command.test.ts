@@ -6,8 +6,11 @@ import {
   collectLoadedSkillsFromCommands,
   confirmDeleteSelectedSkills,
   deleteSelectedSkills,
+  describeSkillApproval,
   filterSkillRows,
   moveSelectedSkills,
+  parseSkillApproveArgs,
+  registerSkillApproveCommand,
   registerSkillsCommand,
   SkillsManagerModal,
   type SkillBatchActionResult,
@@ -605,7 +608,7 @@ describe("registerSkillsCommand", () => {
     };
 
     registerSkillsCommand(pi as any, store as any);
-    assert.strictEqual(commands.length, 1);
+    assert.deepStrictEqual(commands.map((command) => command.name), ["memory-skills", "memory-skill-approve"]);
 
     await commands[0].handler({}, {
       hasUI: false,
@@ -662,7 +665,7 @@ describe("registerSkillsCommand", () => {
     };
 
     registerSkillsCommand(pi as any, store as any);
-    assert.strictEqual(commands.length, 1);
+    assert.deepStrictEqual(commands.map((command) => command.name), ["memory-skills", "memory-skill-approve"]);
 
     await commands[0].handler({}, {
       hasUI: false,
@@ -824,4 +827,131 @@ describe("registerSkillsCommand", () => {
     assert.strictEqual(notifications[1].severity, "info");
     assert.ok(notifications[1].message.includes("Procedural Skills"));
   });
+});
+
+describe("registerSkillApproveCommand", () => {
+  it("parses <skill_id> [approved_by] with operator as the default approver", () => {
+    assert.deepStrictEqual(parseSkillApproveArgs("global:x"), { skillId: "global:x", approvedBy: "operator" });
+    assert.deepStrictEqual(parseSkillApproveArgs("  global:x  Radu Irbe "), { skillId: "global:x", approvedBy: "Radu Irbe" });
+    assert.strictEqual(parseSkillApproveArgs("   "), null);
+  });
+
+  const stagedDoc = (id: string, status = "staged") => ({
+    skillId: id,
+    scope: "global",
+    fileName: "SKILL.md",
+    path: `/tmp/global/${id.split(":").pop()}/SKILL.md`,
+    name: id.split(":").pop(),
+    displayName: "Release Checklist",
+    description: "Steps for a release",
+    created: "2026-12-01",
+    updated: "2026-12-02",
+    body: "# Release\n\n1. Tag\n2. Push",
+    version: 1,
+    semver: "1.1.0",
+    status,
+    extraFrontmatter: status === "approved" ? ['last_reviewed: "2026-11-01"'] : [],
+    ...(status === "approved" ? { approvedBy: "operator", approvedOn: "2026-11-01" } : {}),
+  });
+
+  function harness(options: { mode: string; confirm?: boolean }) {
+    const commands: Array<{ name: string; handler: Function }> = [];
+    const notifications: string[] = [];
+    const approvals: Array<[string, string]> = [];
+    const confirms: Array<{ title: string; message: string }> = [];
+    const loads: string[] = [];
+    const store = {
+      loadIndex: async () => [{ skillId: "global:a" }, { skillId: "global:b" }],
+      loadSkill: async (id: string) => {
+        loads.push(id);
+        return id === "global:missing" ? null : stagedDoc(id, id === "global:a" ? "staged" : "approved");
+      },
+      approve: async (id: string, by: string) => {
+        approvals.push([id, by]);
+        return { success: true, message: `Skill '${id}' approved by ${by} on 2026-12-10.` };
+      },
+    };
+    registerSkillApproveCommand({
+      registerCommand: (name: string, opts: { handler: Function }) => commands.push({ name, handler: opts.handler }),
+    } as any, store as any);
+    const ctx = {
+      mode: options.mode,
+      hasUI: options.mode !== "print",
+      ui: {
+        notify: (message: string) => notifications.push(message),
+        confirm: async (title: string, message: string) => {
+          confirms.push({ title, message });
+          return options.confirm ?? false;
+        },
+      },
+    };
+    return { command: commands[0], ctx, notifications, approvals, confirms, loads };
+  }
+
+  it("approves through the store after the operator confirms, and lists staged skills without arguments", async () => {
+    const h = harness({ mode: "tui", confirm: true });
+    assert.strictEqual(h.command.name, "memory-skill-approve");
+    await h.command.handler("", h.ctx);
+    assert.ok(h.notifications[0].includes("global:a"));
+    assert.ok(!h.notifications[0].includes("global:b"));
+
+    await h.command.handler("global:a operator (D-121)", h.ctx);
+    assert.strictEqual(h.confirms.length, 1);
+    assert.deepStrictEqual(h.approvals, [["global:a", "operator (D-121)"]]);
+    assert.ok(h.notifications[1].startsWith("✅"));
+  });
+
+  it("shows the skill id, name, diff summary and approved_by in the confirm dialog", async () => {
+    const h = harness({ mode: "tui", confirm: true });
+    await h.command.handler("global:b Radu Irbe", h.ctx);
+    const [{ title, message }] = h.confirms;
+    assert.strictEqual(title, "Approve skill global:b?");
+    assert.match(message, /^Skill id: global:b$/m);
+    assert.match(message, /^Name: Release Checklist \(b\)$/m);
+    assert.match(message, /^Diff summary:$/m);
+    assert.match(message, /^  status: approved → approved$/m);
+    assert.match(message, /^  approved_by: operator → Radu Irbe$/m);
+    assert.match(message, /^  approved_on: 2026-11-01 → \d{4}-\d{2}-\d{2}$/m);
+    assert.match(message, /^  last_reviewed: 2026-11-01 → \d{4}-\d{2}-\d{2}$/m);
+    assert.match(message, /^  body: unchanged \(4 lines\)$/m);
+    assert.match(message, /^Approved by: Radu Irbe$/m);
+    assert.match(message, /git\/diff state/);
+  });
+
+  it("describeSkillApproval marks fields a staged skill does not have yet", () => {
+    const message = describeSkillApproval(stagedDoc("global:a") as any, "operator", "2026-12-10");
+    assert.match(message, /^  status: staged → approved$/m);
+    assert.match(message, /^  approved_by: \(none\) → operator$/m);
+    assert.match(message, /^  approved_on: \(none\) → 2026-12-10$/m);
+    assert.match(message, /^  last_reviewed: \(none\) → 2026-12-10$/m);
+  });
+
+  it("does not approve when the operator declines the confirm dialog", async () => {
+    const h = harness({ mode: "tui", confirm: false });
+    await h.command.handler("global:a", h.ctx);
+    assert.strictEqual(h.confirms.length, 1);
+    assert.deepStrictEqual(h.approvals, []);
+    assert.match(h.notifications[0], /not approved \(cancelled\)/);
+  });
+
+  it("reports a missing skill without a confirm dialog or an approval", async () => {
+    const h = harness({ mode: "tui", confirm: true });
+    await h.command.handler("global:missing", h.ctx);
+    assert.deepStrictEqual(h.confirms, []);
+    assert.deepStrictEqual(h.approvals, []);
+    assert.match(h.notifications[0], /not found/);
+  });
+
+  for (const mode of ["print", "rpc", "json"]) {
+    it(`refuses in ${mode} mode without reading, confirming or approving`, async () => {
+      const h = harness({ mode, confirm: true });
+      await h.command.handler("global:a operator", h.ctx);
+      await h.command.handler("", h.ctx);
+      assert.deepStrictEqual(h.approvals, []);
+      assert.deepStrictEqual(h.confirms, []);
+      assert.deepStrictEqual(h.loads, []);
+      assert.strictEqual(h.notifications.length, 2);
+      assert.ok(h.notifications.every((n) => n.includes(`runs only in interactive pi (mode "tui"), not in ${mode} mode`)));
+    });
+  }
 });
