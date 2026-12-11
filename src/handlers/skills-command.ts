@@ -7,7 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import { SkillStore } from "../store/skill-store.js";
-import type { SkillIndex, SkillResult, SkillScope } from "../types.js";
+import { today } from "../store/skill-utils.js";
+import type { SkillDocument, SkillIndex, SkillResult, SkillScope } from "../types.js";
 import {
   Input,
   Key,
@@ -1355,13 +1356,48 @@ async function listStagedSkillIds(store: SkillStore): Promise<string[]> {
 }
 
 /**
+ * What approving `doc` changes, for the operator's confirm dialog. Approval
+ * rewrites only the review frontmatter; the body is written back unchanged.
+ */
+export function describeSkillApproval(doc: SkillDocument, approvedBy: string, stamp: string): string {
+  const lastReviewed = doc.extraFrontmatter
+    .map((line) => /^last_reviewed:\s*"?([^"]*)"?\s*$/.exec(line)?.[1])
+    .find((value) => value !== undefined);
+  const change = (field: string, from: string | undefined, to: string) => `  ${field}: ${from || "(none)"} → ${to}`;
+  return [
+    `Skill id: ${doc.skillId}`,
+    `Name: ${doc.displayName ? `${doc.displayName} (${doc.name})` : doc.name}`,
+    `Description: ${doc.description}`,
+    `Version: ${doc.semver}; path: ${doc.path}`,
+    "Diff summary:",
+    change("status", doc.status, "approved"),
+    change("approved_by", doc.approvedBy, approvedBy),
+    change("approved_on", doc.approvedOn, stamp),
+    change("last_reviewed", lastReviewed, stamp),
+    `  body: unchanged (${doc.body.split("\n").length} lines)`,
+    `Approved by: ${approvedBy}`,
+    "",
+    "This approves the SKILL.md as it is on disk now. Check its git/diff state before you confirm.",
+  ].join("\n");
+}
+
+/**
  * Operator-only promotion of a staged skill to approved (skills convention,
- * OD-4). It is a slash command, so the agent cannot call it via skill_manage.
+ * OD-4). The agent cannot reach it through skill_manage, and the handler
+ * refuses outside the interactive TUI, so `pi -p` or RPC cannot run it either;
+ * the operator confirms each approval in a dialog.
  */
 export function registerSkillApproveCommand(pi: ExtensionAPI, store: SkillStore): void {
   pi.registerCommand(MEMORY_SKILL_APPROVE_COMMAND, {
-    description: "Approve a staged procedural skill: /memory-skill-approve <skill_id> [approved_by]",
+    description: "Approve a staged procedural skill (interactive only): /memory-skill-approve <skill_id> [approved_by]",
     handler: async (args, ctx: ExtensionCommandContext) => {
+      if (ctx.mode !== "tui") {
+        ctx.ui.notify(
+          `❌ /${MEMORY_SKILL_APPROVE_COMMAND} runs only in interactive pi (mode "tui"), not in ${ctx.mode} mode.`,
+          "error",
+        );
+        return;
+      }
       const parsed = parseSkillApproveArgs(args);
       if (!parsed) {
         const staged = await listStagedSkillIds(store);
@@ -1372,6 +1408,20 @@ export function registerSkillApproveCommand(pi: ExtensionAPI, store: SkillStore)
           ].join("\n"),
           "info",
         );
+        return;
+      }
+
+      const doc = await store.loadSkill(parsed.skillId);
+      if (!doc) {
+        ctx.ui.notify(`❌ Skill '${parsed.skillId}' not found.`, "warning");
+        return;
+      }
+      const confirmed = await ctx.ui.confirm(
+        `Approve skill ${doc.skillId}?`,
+        describeSkillApproval(doc, parsed.approvedBy, today()),
+      );
+      if (!confirmed) {
+        ctx.ui.notify(`Skill '${doc.skillId}' not approved (cancelled).`, "info");
         return;
       }
 
