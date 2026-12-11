@@ -4,8 +4,11 @@ live pi-hermes-memory skill stores as status: approved (ops decision D-121).
 
 Every live skill directory that will be replaced is first copied into a
 timestamped backup directory with a manifest.json; `--rollback <backup-dir>`
-restores exactly that state. The installed copies are checked with ops
-skills/validate_skills.py before and after the install.
+restores exactly that state, and only for the six skills below. The installed
+copies are checked with ops skills/validate_skills.py before and after the
+install. If the install fails part-way, the backup is restored before the
+error is re-raised. A skill whose live copy already matches is left alone, so
+a second run changes nothing and writes no backup.
 
 Usage:
   python3 scripts/migrate-convention-skills.py [--dry-run]
@@ -38,6 +41,7 @@ PROJECT_SKILLS = (
     "mta-facing-tacit-mui-gate",
     "ops-multi-writer-worktrees",
 )
+MIGRATED_SKILLS = (*GLOBAL_SKILLS, *PROJECT_SKILLS)
 APPROVAL_KEYS = ("last_reviewed", "approved_by", "approved_on")
 D121_DATE = "2026-12-10"  # the operator adopted the six skills in ops decision D-121 on this date
 
@@ -78,7 +82,7 @@ def run_validator(validator: Path, paths: list[Path]) -> bool:
 
 def stage(source: Path, staging: Path, approved_by: str, approved_on: str) -> list[Path]:
     staged: list[Path] = []
-    for slug in (*GLOBAL_SKILLS, *PROJECT_SKILLS):
+    for slug in MIGRATED_SKILLS:
         src = source / slug
         if not (src / "SKILL.md").is_file() or not (src / "evals" / "eval.md").is_file():
             raise SystemExit(f"error: {src} needs SKILL.md and evals/eval.md")
@@ -95,6 +99,15 @@ def stage(source: Path, staging: Path, approved_by: str, approved_on: str) -> li
     return staged
 
 
+def tree_files(root: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def same_tree(a: Path, b: Path) -> bool:
+    """True when both directories exist and hold the same files with the same bytes."""
+    return a.is_dir() and b.is_dir() and tree_files(a) == tree_files(b)
+
+
 def backup(targets: dict[str, Path], backup_dir: Path) -> None:
     entries = []
     for slug, live in targets.items():
@@ -105,9 +118,43 @@ def backup(targets: dict[str, Path], backup_dir: Path) -> None:
     (backup_dir / "manifest.json").write_text(json.dumps({"created": dt.datetime.now().isoformat(), "entries": entries}, indent=2) + "\n", encoding="utf-8")
 
 
+def check_rollback_entry(entry: object, backup_dir: Path, seen: set[str]) -> str | None:
+    """Why `entry` may not be rolled back, or None. Only the six skills, at their store paths, qualify."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("slug"), str) or not isinstance(entry.get("live"), str):
+        return "entry needs a string slug and live path"
+    if not isinstance(entry.get("existed"), bool):
+        return "entry needs a boolean existed"
+    slug, live = entry["slug"], Path(entry["live"])
+    if slug not in MIGRATED_SKILLS:
+        return f"slug {slug!r} is not one of the six migrated skills"
+    if slug in seen:
+        return f"slug {slug!r} appears twice"
+    if not live.is_absolute() or ".." in live.parts or live.name != slug or live.parent.name != "skills":
+        return f"live path {live} is not <store>/skills/{slug}"
+    store = live.parent.parent
+    if slug in GLOBAL_SKILLS and store.name != "pi-hermes-memory":
+        return f"live path {live} is not under pi-hermes-memory/skills/"
+    if slug in PROJECT_SKILLS and store.parent.name != "projects-memory":
+        return f"live path {live} is not under projects-memory/<project>/skills/"
+    if entry["existed"] and not (backup_dir / "skills" / slug / "SKILL.md").is_file():
+        return f"backup copy {backup_dir / 'skills' / slug} is missing"
+    return None
+
+
 def rollback(backup_dir: Path) -> int:
     manifest = json.loads((backup_dir / "manifest.json").read_text(encoding="utf-8"))
-    for entry in manifest["entries"]:
+    entries = manifest.get("entries") if isinstance(manifest, dict) else None
+    if not isinstance(entries, list):
+        print(f"error: {backup_dir / 'manifest.json'} has no entries list; nothing restored", file=sys.stderr)
+        return 2
+    seen: set[str] = set()
+    for entry in entries:
+        problem = check_rollback_entry(entry, backup_dir, seen)
+        if problem:
+            print(f"error: refusing to roll back {backup_dir}: {problem}; nothing restored", file=sys.stderr)
+            return 2
+        seen.add(entry["slug"])
+    for entry in entries:
         live = Path(entry["live"])
         if live.exists():
             shutil.rmtree(live)
@@ -151,8 +198,14 @@ def main() -> int:
             print("error: staged skills fail validate_skills.py; nothing was installed", file=sys.stderr)
             return 1
 
-        for slug, live in targets.items():
-            print(f"  {slug} -> {live}{' (replaces existing)' if live.exists() else ' (new)'}")
+        changed = [dst for dst in staged if not same_tree(dst, targets[dst.name])]
+        for dst in staged:
+            live = targets[dst.name]
+            state = " (replaces existing)" if live.exists() else " (new)"
+            print(f"  {dst.name} -> {live}{state if dst in changed else ' (unchanged)'}")
+        if not changed:
+            print("all six skills are already installed; nothing to do")
+            return 0
         if args.dry_run:
             print("dry run: nothing written")
             return 0
@@ -160,15 +213,20 @@ def main() -> int:
         backup_root = (args.backup_root or agent_root / "skill-migration-backups").expanduser()
         backup_root.mkdir(parents=True, exist_ok=True)
         backup_dir = Path(tempfile.mkdtemp(prefix=dt.datetime.now().strftime("%Y%m%dT%H%M%S-"), dir=backup_root))
-        backup(targets, backup_dir)
+        backup({dst.name: targets[dst.name] for dst in changed}, backup_dir)
         print(f"backup written to {backup_dir}")
 
-        for dst in staged:
-            live = targets[dst.name]
-            if live.exists():
-                shutil.rmtree(live)
-            live.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(dst, live)
+        try:
+            for dst in changed:
+                live = targets[dst.name]
+                if live.exists():
+                    shutil.rmtree(live)
+                live.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(dst, live)
+        except BaseException:
+            print(f"error: install failed; restoring from {backup_dir}", file=sys.stderr)
+            rollback(backup_dir)
+            raise
 
     print("validating installed skills")
     if not run_validator(validator, list(targets.values())):
