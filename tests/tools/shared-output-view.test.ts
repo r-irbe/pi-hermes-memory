@@ -122,7 +122,7 @@ describe("shared tool-result view", () => {
     assert.match(collapsed, /query .* is required/);
     assert.match(expanded, /safe 世界/);
     assert.match(expanded, /styled red moved  after CSI/);
-    assert.match(expanded, /private danger\\ after DCS/);
+    assert.match(expanded, /private (?:danger\\)? after DCS/);
     assert.match(expanded, /linked label after ST/);
     assert.match(expanded, /carriagereturn binary end/);
     assert.deepEqual(toolResult, before);

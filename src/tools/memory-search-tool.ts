@@ -57,10 +57,10 @@ Returns matching memory entries with their mutation target, scope, and dates. Th
       category: Type.Optional(StringEnum(['failure', 'correction', 'insight', 'preference', 'convention', 'tool-quirk'] as const, { description: 'Filter by memory category.' })),
       limit: Type.Optional(Type.Number({ description: 'Maximum results to return (default: 10, max: 20).' })),
     }),
-    execute: async (_id: string, args: { query: string; project?: string; target?: 'memory' | 'user' | 'failure' | 'project'; category?: string; limit?: number }) => {
+    execute: async (_id: string, args: { query: string; project?: string; target?: unknown; category?: unknown; limit?: number }) => {
       const query = args.query;
       const project = args.project;
-      const target = args.target;
+      const target = args.target as 'memory' | 'user' | 'failure' | 'project' | undefined;
       const category = args.category as MemoryCategory | undefined;
       const limit = Math.min(args.limit || 10, 20);
 
